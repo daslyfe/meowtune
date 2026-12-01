@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# MeowTune commands. Run as `meow <command>` from anywhere in this repo.
+#
+#   meow install           build and install the VST3 and AU to ~/Library/Audio/Plug-Ins
+#   meow install --system  same, to /Library/Audio/Plug-Ins (every user)
+#   meow build             build without installing
+#   meow clean             delete the build output
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+NAME="MeowTune"
+
+setup() {
+    echo "==> Checking tools"
+    if ! xcode-select -p >/dev/null 2>&1; then
+        xcode-select --install || true
+        echo "meow: install the Xcode command line tools (a window just opened), then run this again" >&2
+        exit 1
+    fi
+    if ! command -v cmake >/dev/null 2>&1; then
+        command -v brew >/dev/null 2>&1 || { echo "meow: install Homebrew (https://brew.sh) or CMake, then run this again" >&2; exit 1; }
+        brew install cmake
+    fi
+    if git submodule status 2>/dev/null | grep -q '^-'; then
+        echo "==> Fetching submodules"
+        git submodule update --init --recursive
+    fi
+}
+
+build() {
+    echo "==> Building"
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
+    cmake --build build --config Release --target "${NAME}_VST3" "${NAME}_AU" -j "$(sysctl -n hw.ncpu)"
+}
+
+case "${1:-}" in
+    install)
+        ROOT="$HOME/Library/Audio/Plug-Ins"
+        [[ "${2:-}" == "--system" ]] && ROOT=/Library/Audio/Plug-Ins
+        setup
+        build
+        echo "==> Installing"
+        OUT="build/${NAME}_artefacts/Release"
+        SUDO=""
+        mkdir -p "$ROOT" 2>/dev/null || true
+        [[ -w "$ROOT" ]] || SUDO=sudo
+        $SUDO mkdir -p "$ROOT/VST3" "$ROOT/Components"
+        $SUDO rm -rf "$ROOT/VST3/$NAME.vst3" "$ROOT/Components/$NAME.component"
+        $SUDO ditto "$OUT/VST3/$NAME.vst3" "$ROOT/VST3/$NAME.vst3"
+        $SUDO ditto "$OUT/AU/$NAME.component" "$ROOT/Components/$NAME.component"
+        # A development certificate keeps the plugins' identity across rebuilds, so macOS remembers
+        # the folder access you allow.
+        IDENTITY=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -n 1)
+        if [[ -n "$IDENTITY" ]]; then
+            echo "==> Signing"
+            $SUDO codesign --force --deep --timestamp=none --sign "$IDENTITY" "$ROOT/VST3/$NAME.vst3"
+            $SUDO codesign --force --deep --timestamp=none --sign "$IDENTITY" "$ROOT/Components/$NAME.component"
+        else
+            echo "meow: no Apple Development certificate in the keychain; left ad-hoc signed" >&2
+        fi
+        killall -9 AudioComponentRegistrar 2>/dev/null || true   # so hosts see the new AU
+        echo "Installed $ROOT/VST3/$NAME.vst3"
+        echo "Installed $ROOT/Components/$NAME.component" ;;
+    build) setup; build ;;
+    clean) rm -rf build ;;
+    ""|help|-h|--help) sed -n '2,8s/^# \{0,1\}//p' "$0" ;;
+    *) echo "meow: unknown command '$1'" >&2; exit 1 ;;
+esac
